@@ -1,0 +1,208 @@
+# ===== YouTuber–Brand Matcher config =====
+
+youtube:
+  api_key_env: YOUTUBE_API_KEY      # name of the env var holding the key (.env)
+  videos_per_channel: 12            # how many recent uploads to analyze
+  comments_per_video: 50            # top comments per video (max 100 per call)
+  region_code: IN                   # biases context search toward India
+  relevance_language: null          # e.g. "te" for Telugu, "hi" for Hindi; null = any
+  context_search_results: 50        # videos returned by one context search (max 50)
+  max_channels_from_context: 3      # how many matching channels to fully fetch
+
+# Subscriber ranges used when the input tier is a label.
+# null as the upper bound = no limit.
+tiers:
+  small:  [1000, 100000]
+  medium: [100000, 1000000]
+  large:  [1000000, null]
+
+# When the tier is a single number like "100K", accept ±50% around it.
+single_value_tolerance: 0.5
+
+# Videos at or under this many seconds are tagged as Shorts.
+# (Shorts can be up to 180s now, but 60s avoids mislabeling short long-form videos.)
+shorts_max_seconds: 60
+
+output_dir: data/raw
+
+# ===== Step 2: transcripts =====
+transcripts:
+  output_dir: data/transcribed
+  # Caption languages to prefer, in order. If none match, any available track is used.
+  preferred_languages: ["te", "hi", "en", "ta", "kn", "ml"]
+  request_delay_seconds: 1.0        # pause between caption requests (lowers block risk)
+  proxy_url_env: TRANSCRIPT_PROXY_URL   # optional; only needed if YouTube blocks your IP
+
+  whisper:                          # fallback when a video has no captions
+    enabled: true
+    model: small                    # tiny | base | small | medium | large-v3
+    device: auto                    # auto | cpu | cuda
+    compute_type: int8              # int8 works on CPU and GPU
+    max_video_minutes: 20           # skip Whisper for longer videos
+
+# ===== LLM (Vaaya router, OpenAI-compatible; model names are OpenRouter slugs) =====
+llm:
+  base_url: https://vaaya.ai/api/llm/v1
+  api_key_env: VAAYA_API_KEY        # put your Vaaya key in .env under this name
+  models:
+    video_analysis: openai/gpt-4o-mini   # cheap model for per-video extraction
+    comment_labeling: openai/gpt-4o-mini # cheap model for comment labels (Step 4)
+    profile_writer: openai/gpt-4o-mini   # 1 call per channel; upgrade if summaries look weak
+    query_planning: openai/gpt-4o-mini   # Agent 2: profile -> search queries
+    company_extraction: openai/gpt-4o-mini  # Agent 2: search results -> company names
+    sponsor_extraction: openai/gpt-4o-mini  # Agent 2: video descriptions -> sponsors
+    size_guess: openai/gpt-4o-mini          # Agent 2: rough small/medium/big guess (1 call)
+    relevance_check: openai/gpt-4o-mini     # Agent 2: drop off-niche companies (1 call)
+    website_pick: openai/gpt-4o-mini        # Agent 2: choose official site when unclear
+    enrichment: openai/gpt-4o-mini          # Agent 2: 1 call per company (fields, size, signals)
+    audience_fit: openai/gpt-4o-mini        # Agent 2: creator audience vs company customers (1 call / 30)
+    brief_parsing: openai/gpt-4o-mini       # Modes 1/2: plain-English brief -> filters
+    creator_fit: openai/gpt-4o-mini         # Modes 1/4: creators' audiences vs what the brand needs
+    company_brief: openai/gpt-4o-mini       # Mode 2: company brief -> virtual profile
+  temperature: 0.1
+  max_retries: 3
+  timeout_s: 120                    # company extraction sends 5 pages of text; 60s was too short
+
+# ===== Step 3: per-video analysis =====
+analysis:
+  output_dir: data/analyzed
+  max_transcript_chars: 6000        # longer transcripts keep the first 75% + last 25%
+  max_description_chars: 1500
+  min_transcript_chars: 200         # below this, the LLM is told to lean on title/tags
+  max_workers: 4                    # videos analyzed in parallel
+  categories:                       # fixed list so Step 4 can count across videos
+    - Tech & Gadgets
+    - Home Appliances
+    - Software & AI
+    - Gaming
+    - Personal Finance & Investing
+    - Business & Startups
+    - Education & Careers
+    - Fitness & Health
+    - Food & Cooking
+    - Beauty & Fashion
+    - Travel
+    - Automobiles
+    - Entertainment & Comedy
+    - Lifestyle & Vlogs
+    - Music & Dance
+    - News & Current Affairs
+    - Parenting & Kids
+    - Sports
+    - Spirituality & Devotional
+    - Agriculture & Farming
+    - Real Estate & Home Decor
+    - Other
+
+# ===== Step 4: audience + channel profile =====
+profile:
+  output_dir: data/profiles
+  max_comments_per_channel: 300     # spread evenly across videos
+  comment_batch_size: 25            # comments per LLM call
+  max_workers: 4                    # batches labeled in parallel
+  secondary_min_videos: 2           # a category needs >= 2 videos to count as a secondary niche
+  comment_confidence:               # labeled comments needed for each confidence level
+    high: 200
+    medium: 50
+
+# ===== Agent 2: Firecrawl =====
+firecrawl:
+  api_key_env: FIRECRAWL_API_KEY
+  base_url: https://api.firecrawl.dev/v2
+  country: IN
+  min_interval_s: 6.5               # free plan ~10 requests/min per endpoint
+
+# ===== Step 5: company discovery =====
+discovery:
+  output_dir: data/companies
+  query_counts:                     # how many queries of each kind the LLM writes
+    niche: 4
+    promotion: 4
+    growth: 3
+    youtube: 2                      # YouTube sponsor-mining searches (100 quota units each)
+  results_per_query: 5              # web results per Firecrawl search
+  scrape_search_results: true       # fetch page text (+1 credit per result) -> far better extraction
+  max_chars_per_page: 4000          # page text sent to the LLM per result
+  recent_tbs: "qdr:y"               # promotion/growth searches limited to the past year
+  sponsor_videos_per_query: 25
+  max_candidates: 40                # top companies kept for enrichment (Step 6)
+  # Reserved share of company slots per company size, chosen by the CREATOR's tier.
+  # Not part of the score; only decides how many small/medium/big companies are kept.
+  # Unused slots go to the best remaining companies. 'unknown' company size counts as small.
+  size_shares:
+    small:  {small: 0.40, medium: 0.35, big: 0.25}   # creator tier: small
+    medium: {small: 0.30, medium: 0.40, big: 0.30}   # creator tier: medium
+    large:  {small: 0.15, medium: 0.35, big: 0.50}   # creator tier: large
+
+  exclude_domains: [amazon.in, amazon.com, flipkart.com, myntra.com, croma.com, reliancedigital.in,
+                    youtube.com, wikipedia.org, instagram.com, facebook.com, linkedin.com, x.com,
+                    twitter.com, quora.com, reddit.com, google.com,
+                    # link shorteners / link pages are never a company's website
+                    bit.ly, linktr.ee, tinyurl.com, amzn.to, fkrt.it, fkrt.co, wa.me, t.me, goo.gl,
+                    rebrand.ly, shorturl.at, cutt.ly, lnkd.in, bitli.in, msha.ke, linkin.bio]
+  exclude_names: [Amazon, Flipkart, Myntra, Croma, Reliance Digital, YouTube, Google, Instagram,
+                  ChatGPT, Gemini, Copilot, WhatsApp, Android, iOS, Windows, UPI]
+
+# ===== Step 6: company enrichment =====
+enrichment:
+  output_dir: data/enriched
+  cache_dir: data/enriched/companies   # per-company results, reused across creators
+  cache_days: 30                       # re-research a company after this many days
+  map_limit: 2000                      # URLs to list per site (1 credit regardless); big global
+                                       # sites need many so the India pages (/in/) are included
+  max_pages_per_company: 5             # home + promotion/about/contact/products (careers if room)
+  max_chars_per_page: 5000             # page text sent to the LLM per page
+  news_results: 5                      # snippets for employees/funding/news (2 credits)
+  placeholder_min_chars: 300           # less text than this across all pages = placeholder site
+
+  # Your manual corrections. Company name -> correct website, or null to exclude it.
+  # Overrides win over anything Step 5/6 found. Names are matched loosely ("Fire-Boltt" = "fireboltt").
+  website_overrides:
+    "MONJAY": null                     # monjayproductions.com is a 'launching soon' production house
+    # "Some Brand": somebrand.in
+
+# ===== Step 7: Match Score + report =====
+scoring:
+  output_dir: data/reports
+  weights: {N: 0.45, P: 0.30, A: 0.25}   # Match Score = 100 x (0.45 N + 0.30 P + 0.25 A)
+  n_cos_low: 0.20                        # raw cosine treated as N = 0 (unrelated texts score ~0.2)
+  n_cos_high: 0.60                       # raw cosine treated as N = 1 (very similar texts ~0.6)
+  min_N: 0.15                            # below this (rescaled) N = off-niche, not ranked
+  embedding_model: all-MiniLM-L6-v2      # free local model (~90 MB, downloads once)
+  price_unknown: 0.5                     # price fit when a price range is missing
+
+# ===== Mode 1: brief -> YouTubers =====
+find_youtubers:
+  output_dir: data/reports
+  queries: 3                         # YouTube searches written from the brief (101 quota each)
+  max_channels: 5                    # channels fully analyzed (each runs Agent 1 Steps 1-4)
+  default_size: small                # used when the brief gives no size
+  profile_cache_days: 14             # reuse a channel's profile if newer than this
+  weights: {N: 0.45, Q: 0.30, A: 0.25}
+  n_cos_low: 0.30                    # Mode 1 N range: brief vs creator texts score higher than
+  n_cos_high: 0.80                   # creator vs company texts, so the band is shifted up
+  # Budget rule (placeholder until you decide it): estimated cost per video =
+  #   median views / 1000 x this rate. null = no budget filtering.
+  rate_inr_per_1000_views: null
+
+# Creator quality Q = 0.5*e + 0.3*v + 0.2*u  (shown for every creator, never used to remove anyone)
+quality:
+  engagement_full: 0.06              # e = engagement rate / 6%  (capped at 1)
+  view_sub_full: 0.5                 # v = view-to-sub ratio / 0.5
+  uploads_full: 3                    # u = uploads per week / 3
+  weights: {e: 0.5, v: 0.3, u: 0.2}
+
+# ===== Mode 2: brief -> companies =====
+find_companies:
+  output_dir: data/reports
+  max_enrich: 20                     # companies researched in Step 6 (~7 Firecrawl credits each)
+  use_youtube_sponsors: true         # also find brands sponsoring creators in this niche (~200 quota)
+  weights_with_price: {N: 0.45, P: 0.30, A: 0.25}   # when the brief gives an audience budget (A = price fit)
+  weights_no_price:   {N: 0.60, P: 0.40}            # when it doesn't
+  n_cos_low: 0.30                    # Mode 2 N range (brief vs company texts score high, like Mode 1)
+  n_cos_high: 0.80
+
+# ===== Mode 4: company -> YouTubers =====
+company_to_youtubers:
+  default_creator_size: "1K-1M"      # small + medium creators unless --creator-size is given
+  max_channels: 5                    # creators fully analyzed (search + ranking settings come from find_youtubers)
